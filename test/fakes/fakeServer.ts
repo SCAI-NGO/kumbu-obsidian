@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // In-memory RemoteApi that behaves like the server's endpoints, with scripted holds and failures.
 import {
   OfflineError, RejectedError,
@@ -10,8 +10,9 @@ import { normaliseText, versionOf, versionOfBytes } from "../../src/engine/versi
 
 /** vaults() is not among them: it never goes through enter, so hold and failNext would do nothing. */
 type Method = Exclude<keyof RemoteApi, "vaults">;
-interface StoredNote { content: string; lastWriter: string; at: string; version: Version; }
-interface StoredFile { bytes: Uint8Array; lastWriter: string; at: string; version: Version; }
+/** `created`: when the path came into being, kept across writes, as the server's createdAt. */
+interface StoredNote { content: string; lastWriter: string; at: string; created: string; version: Version; }
+interface StoredFile { bytes: Uint8Array; lastWriter: string; at: string; created: string; version: Version; }
 
 const OVERLAP_MS = 5 * 60_000;
 const WRITES = new Set<Method>(["put", "remove", "move", "putFile", "removeFile"]);
@@ -45,6 +46,8 @@ export class FakeServer implements RemoteApi {
   vaultsAsked = 0;
   /** Whether the versions list names each attachment's size, as a server from 0.6.0 on does. */
   sizes = true;
+  /** Whether the versions list names each entry's creation and last write, as a server from 0.8.0 on does. */
+  times = true;
   private readonly holds = new Map<Method, Promise<void>[]>();
   private readonly failures = new Map<Method, Error[]>();
   private readonly dropped = new Set<Method>();
@@ -119,10 +122,13 @@ export class FakeServer implements RemoteApi {
     const sinceAt = since === null ? NaN : Date.parse(since);
     const attachments = this.attachmentsSupported;
     // As the server: with attachments, every entry has its kind; without, attachments are nowhere in the answer.
-    // A 0.6.0 server also names each attachment's size; `sizes = false` plays an older one.
+    // A 0.6.0 server also names each attachment's size; `sizes = false` plays an older one. A 0.8.0 one names the
+    // times; `times = false` plays an older one.
     const entry = (path: string, version: Version, kind: FileKind): RemoteEntry => {
       const size = kind === "note" || !this.sizes ? undefined : this.files.get(path)?.bytes.byteLength;
-      return attachments ? { path, version, kind, ...(size === undefined ? {} : { size }) } : { path, version };
+      const stored = this.notes.get(path) ?? this.files.get(path);
+      const times = this.times && stored ? { createdAt: stored.created, writtenAt: stored.at } : {};
+      return attachments ? { path, version, kind, ...(size === undefined ? {} : { size }), ...times } : { path, version };
     };
     const files = attachments ? this.files : new Map<string, StoredFile>();
     if (Number.isNaN(sinceAt)) {
@@ -155,7 +161,8 @@ export class FakeServer implements RemoteApi {
     if (existing && existing.version !== base) return { ok: false, conflict: { content: existing.content, version: existing.version } };
     // A base for a note that is gone is the server's 404, which the client turns into a create.
     await this.store(path, content, this.deviceWriter);
-    return this.leave("put", { ok: true, version: this.notes.get(path)!.version });
+    const version = this.notes.get(path)!.version;
+    return this.leave("put", base !== null && !existing ? { ok: true, version, recreated: true } : { ok: true, version });
   }
 
   async remove(path: string, base: Version): Promise<DeleteResult> {
@@ -235,7 +242,8 @@ export class FakeServer implements RemoteApi {
 
   private async storeFile(path: string, bytes: Uint8Array, writer: string, at = this.now()): Promise<void> {
     const copy = bytes.slice();
-    this.files.set(path, { bytes: copy, lastWriter: writer, at: new Date(at).toISOString(), version: await versionOfBytes(copy) });
+    const stamp = new Date(at).toISOString();
+    this.files.set(path, { bytes: copy, lastWriter: writer, at: stamp, created: this.files.get(path)?.created ?? stamp, version: await versionOfBytes(copy) });
     this.touch(path, at);
   }
 
@@ -244,7 +252,8 @@ export class FakeServer implements RemoteApi {
     const text = normaliseText(content);
     const version = await versionOf(text);
     const previous = this.notes.get(path)?.content;
-    this.notes.set(path, { content: text, lastWriter: writer, at: new Date(at).toISOString(), version });
+    const stamp = new Date(at).toISOString();
+    this.notes.set(path, { content: text, lastWriter: writer, at: stamp, created: this.notes.get(path)?.created ?? stamp, version });
     this.touch(path, at);
     return previous;
   }

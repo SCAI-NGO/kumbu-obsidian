@@ -1,18 +1,25 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // The engine's ports and the types every part of the plugin shares.
 
 export type Version = string; // 12 hex chars
 /** What a path holds on a server with attachments; a server without them gives no kind. "folder": a folder marker. */
 export type FileKind = "note" | "image" | "pdf" | "folder";
-/** `size`: an attachment's bytes, from a server at 0.6.0 or newer, which keeps files larger than the plugin reads. */
-export interface RemoteEntry { path: string; version: Version | null; kind?: FileKind; size?: number; } // vault-relative path; null = deleted
+/**
+ * `size`: an attachment's bytes, from a server at 0.6.0 or newer, which keeps files larger than the plugin reads.
+ * `createdAt`, `writtenAt`: when the file came into being and was last written in Kumbu² (ISO, UTC), from a server at
+ * 0.8.0 or newer; a query's file.ctime and file.mtime.
+ */
+export interface RemoteEntry {
+  path: string; version: Version | null; kind?: FileKind; size?: number; createdAt?: string; writtenAt?: string; // vault-relative path; null = deleted
+}
 export interface VersionsAnswer {
   full: boolean; entries: RemoteEntry[]; cursor: string; state: string | null; damaged: number; unchanged: boolean;
   /** The server keeps attachments: it lists them, and serves them through readFile, putFile and removeFile. */
   attachments: boolean;
 }
 export interface RemoteNote { path: string; content: string; version: Version; lastWriter: string; lastWriteAt: string; }
-export type PutResult = { ok: true; version: Version } | { ok: false; conflict: { content: string; version: Version } };
+/** `recreated`: written with a base the server no longer had (trashed elsewhere), so it was made anew. */
+export type PutResult = { ok: true; version: Version; recreated?: true } | { ok: false; conflict: { content: string; version: Version } };
 export type DeleteResult = { ok: true } | { ok: false; conflict: { content: string; version: Version } | null }; // null: already gone
 export type MoveResult = { ok: true; version: Version } | { ok: false };
 /** An attachment's bytes, exactly as stored, and their version. */
@@ -24,6 +31,11 @@ export type FileDeleteResult = { ok: true } | { ok: false; conflict: { version: 
 /** 401, or a 403 without a refusal's code: the key expired or was revoked. */
 export class AuthError extends Error {}
 /**
+ * A vault's 404: this key or session can't open the vault any more, while the session itself may be fine. A host that
+ * tells the two apart (`onVaultGone`) treats the vault as gone; to any other it is an AuthError, as before.
+ */
+export class VaultGoneError extends AuthError {}
+/**
  * 400/413 (and pairing's 404/409/429): the server's sentence is the message.
  * status 403: a refusal, a 403 with a code (read-only, structural, closing, owner-inactive, or one newer than this plugin).
  */
@@ -34,6 +46,17 @@ export class RejectedError extends Error {
 export class OfflineError extends Error {
   constructor(message: string, readonly retryAfterMs: number | null = null) { super(message); }
 }
+/**
+ * 409 `vault-changed`: the name asked by is another vault's now (renamed, or an alias moved), so nothing was read or
+ * written. Tried again as offline, after the host has read the vault list again.
+ */
+export class VaultChangedError extends OfflineError {}
+
+/**
+ * A note back after a trash met an edit: trashed here and edited elsewhere (Kumbu²'s edit came back here), or trashed
+ * elsewhere and edited here (made again in Kumbu² with this device's text). Nothing is lost either way; the person is told.
+ */
+export type CameBack = "trashed-here" | "trashed-elsewhere";
 
 /** `id`: stays when the vault is renamed, unlike its name, which is also per member (an alias). */
 export interface ListedVault { id?: string; name: string; canWrite: boolean; shared?: boolean; level?: string; discreet?: boolean; }
