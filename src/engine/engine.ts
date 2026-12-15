@@ -1,12 +1,12 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // The sync engine (spec §6): one serial queue per vault, every decision from local, remote and base versions.
 import { conflictCopyText } from "./conflict";
 import { decide, type Action } from "./decide";
 import { makePlan, type Choice, type FirstSyncSummary, type MergePlan } from "./firstSync";
-import { attachmentKind, conflictCopyPath, eligibility, isMarker, MARKER } from "./paths";
+import { attachmentKind, conflictCopyPath, eligibility, isMarker, isSourceFile, MARKER, TYPES_FILE } from "./paths";
 import {
-  AuthError, OfflineError, RejectedError,
-  type Clock, type FetchPolicy, type FileStat, type MoveResult, type VersionsAnswer, type ConnectionMode, type LocalFiles, type NotSynced, type RemoteApi,
+  AuthError, OfflineError, RejectedError, VaultChangedError, VaultGoneError,
+  type CameBack, type Clock, type FetchPolicy, type FileStat, type MoveResult, type VersionsAnswer, type ConnectionMode, type LocalFiles, type NotSynced, type RemoteApi,
   type StateStore, type SyncState, type SyncStatus, type Version,
 } from "./ports";
 import { SerialQueue } from "./queue";
@@ -16,13 +16,31 @@ export interface EngineOptions {
   vault: string; device: string; local: LocalFiles; remote: RemoteApi; state: StateStore; clock: Clock;
   onStatus(s: SyncStatus): void;
   onConflict(original: string, copy: string): void;
+  onCameBack?(path: string, why: CameBack): void;
   onAuthLost(): void;
+  /** The vault answered 404 (VaultGoneError): it is gone for this key or session, which may itself be fine. Without
+   * it, that is a lost key (onAuthLost), as the Obsidian plugin has it. The engine stops either way. */
+  onVaultGone?(): void;
+  /** The name this engine asks by is another vault's now: the host reads the vault list again. */
+  onVaultChanged?(): void;
   /** A first sync finished, also one that finished on a retry after its first attempt failed. */
   onFirstSyncDone?(summary: FirstSyncSummary): void;
   /** The user closed the first sync's question without an answer: nothing was saved. */
   onFirstSyncCancelled?(): void;
   /** Without one, every attachment under the limit is downloaded. */
   fetchPolicy?: FetchPolicy;
+  /**
+   * The vault's .obsidian/types.json comes down too, so a query here converts values as the server's does (ADR 0053).
+   * Only ever downloaded: Kumbu²'s copy replaces or removes the one here, and nothing of it is sent. The web app's
+   * copy asks for it; the Obsidian plugin doesn't, as Obsidian keeps its own.
+   */
+  typesFile?: boolean;
+  /**
+   * The files sources keep beside their notes (isSourceFile) come down too, so an article shows its pictures offline.
+   * Only ever downloaded, as the types file: only the source writes them. The web app's copy asks for them; the Obsidian
+   * plugin doesn't, as it doesn't see external notes (ADR 0190).
+   */
+  sourceFiles?: boolean;
 }
 
 /** 15 MB per PDF or image, as the server takes them; notes keep their 1 MiB (MAX_BYTES). */
@@ -70,7 +88,13 @@ type Content = string | ArrayBuffer;
  * A PDF, an image or a folder marker: its bytes go through the binary ports. Its version is of the bytes, but a
  * marker's is always MARKER_VERSION: it holds nothing, so only whether it exists counts.
  */
-const isFile = (path: string) => attachmentKind(path) !== null || isMarker(path);
+const isFile = (path: string) => attachmentKind(path) !== null || isMarker(path) || path === TYPES_FILE;
+
+/** The types file's decision: Kumbu²'s copy, whatever is here. Nothing is ever sent. */
+function comeDown(local: Version | null, remote: Version | null): Action {
+  if (remote === null) return local === null ? { kind: "nothing" } : { kind: "trashLocal" };
+  return local === remote ? { kind: "recordBase", version: remote } : { kind: "download" };
+}
 
 export class SyncEngine {
   private readonly o: EngineOptions;
@@ -113,6 +137,11 @@ export class SyncEngine {
   private offline = false;
   private retryHandle: unknown = null;
   private retryDelay = 0;
+  /**
+   * A full check ended before it looked at every path (the network went): the next check is full too, as only a full
+   * one finds a file changed while the engine wasn't running.
+   */
+  private fullOwed = false;
   private copiesMade = 0;
   /**
    * Folders a remote delete or move took a note out of. Kumbu² has no empty folders, so each is deleted once it is
@@ -212,9 +241,18 @@ export class SyncEngine {
     };
   }
 
+  private eligibility(path: string): ReturnType<typeof eligibility> {
+    return eligibility(path, this.supportsAttachments, this.o.typesFile === true, this.o.sourceFiles === true);
+  }
+
+  /** Kumbu²'s copy wins, whatever happened here: the types file, and a source's files. */
+  private comesDownOnly(key: string): boolean {
+    return key === TYPES_FILE || (this.o.sourceFiles === true && isSourceFile(key));
+  }
+
   localChanged(path: string): void {
     if (this.stopped) return;
-    const kind = eligibility(path, this.supportsAttachments);
+    const kind = this.eligibility(path);
     if (kind === "ignored") return;
     if (kind === "attachment") {
       this.attachments.add(path);
@@ -233,7 +271,7 @@ export class SyncEngine {
 
   localDeleted(path: string): void {
     if (this.stopped) return;
-    const kind = eligibility(path, this.supportsAttachments);
+    const kind = this.eligibility(path);
     if (kind === "attachment") {
       this.attachments.delete(path);
       this.emit();
@@ -247,8 +285,8 @@ export class SyncEngine {
 
   localRenamed(from: string, to: string): void {
     if (this.stopped) return;
-    const fromSync = eligibility(from, this.supportsAttachments) === "sync";
-    const toSync = eligibility(to, this.supportsAttachments) === "sync";
+    const fromSync = this.eligibility(from) === "sync";
+    const toSync = this.eligibility(to) === "sync";
     if (!fromSync || !toSync || isFile(from) !== isFile(to)) {
       // In or out of what syncs (a dot folder, an extension change), or a note becoming a file: a delete and a create.
       this.localDeleted(from);
@@ -343,7 +381,7 @@ export class SyncEngine {
     if (this.stopped) return Promise.resolve();
     if (this.firstSyncChoose !== null) return this.firstSyncJob().then(() => undefined);
     const last = this.state.lastSyncAt === null ? NaN : Date.parse(this.state.lastSyncAt);
-    const asFull = full || this.state.cursor === null || !(this.o.clock.now() - last < FULL_AFTER_MS);
+    const asFull = full || this.fullOwed || this.state.cursor === null || !(this.o.clock.now() - last < FULL_AFTER_MS);
     return this.run(() => this.runCheck(asFull), asFull ? "check:full" : "check");
   }
 
@@ -401,6 +439,7 @@ export class SyncEngine {
   }
 
   private async runCheck(full: boolean): Promise<void> {
+    if (full) this.fullOwed = true;
     const answer = await this.o.remote.versions(full ? null : this.state.cursor, null);
     await this.readShared();
     if (this.checkedRights !== null && this.rights !== this.checkedRights) this.retryRefused();
@@ -423,6 +462,7 @@ export class SyncEngine {
         pathFailed = true;
       }
     }
+    if (full) this.fullOwed = false;
     // The old cursor stays while a path failed, so the next check asks for it again.
     if (!pathFailed) await this.finishCheck(answer);
   }
@@ -456,8 +496,9 @@ export class SyncEngine {
     // A server without attachments lists notes only. With them, a deleted path comes without a kind (the server's
     // `deleted` is a list of paths): its extension says what it was, so syncPath treats it as notes' deletions are.
     const kinds = new Set([undefined, "note", ...(answer.attachments ? ["image", "pdf", "folder"] : [])]);
+    // The types file is listed as a file, a kind left alone otherwise.
     const entries = answer.entries
-      .filter((e) => kinds.has(e.kind))
+      .filter((e) => kinds.has(e.kind) || (this.o.typesFile === true && answer.attachments && keyOf(e.path) === TYPES_FILE))
       .map((e) => ({ key: keyOf(e.path), version: e.version, size: e.size }))
       .sort((a, b) => cmp(a.key, b.key));
     if (isFull) this.remoteSizes.clear();
@@ -549,7 +590,7 @@ export class SyncEngine {
     const sides = new Map<string, { local: Version | null; remote: Version | null }>();
     for (const key of keys) {
       // A marker is never shown, nor asked about (both sides' is the same): the normal decision below syncs it.
-      if (this.state.bases[key] !== undefined || isMarker(key)) continue;
+      if (this.state.bases[key] !== undefined || isMarker(key) || this.comesDownOnly(key)) continue;
       if (this.leftInKumbu(key, remote.get(key) ?? null)) continue;
       const local = await this.localVersion(key, this.localPathOf.get(key) ?? key);
       // Stays as it is whatever the choice, so it is no part of the question: syncPath lists it.
@@ -650,8 +691,15 @@ export class SyncEngine {
     if (full) this.attachments.clear();
     // Markers are dot files, so in no list: looked for only by a full check, and only where they sync.
     const markers = full && this.supportsAttachments ? await this.o.local.listMarkers() : [];
-    for (const path of [...(await this.o.local.list()), ...markers]) {
-      const kind = eligibility(path, this.supportsAttachments);
+    // A dot file too, in no list: looked at by its path.
+    const types = this.eligibility(TYPES_FILE) === "sync" && (await this.o.local.stat(TYPES_FILE)) !== null ? [TYPES_FILE] : [];
+    // In dot folders, so in no list either: only ever downloaded, so the ones here are the ones synced.
+    const sources = [];
+    if (this.o.sourceFiles === true) {
+      for (const key of Object.keys(this.state.bases)) if (isSourceFile(key) && (await this.o.local.stat(key)) !== null) sources.push(key);
+    }
+    for (const path of [...(await this.o.local.list()), ...markers, ...types, ...sources]) {
+      const kind = this.eligibility(path);
       if (kind === "attachment") this.attachments.add(path);
       if (kind !== "sync") continue;
       const key = keyOf(path);
@@ -667,7 +715,7 @@ export class SyncEngine {
   private async syncPath(key: string, remote: Version | null, damagedPossible: boolean): Promise<void> {
     // Decided now; set again below if Kumbu² still can't hand it over.
     this.unserved.delete(key);
-    if (eligibility(key, this.supportsAttachments) !== "sync" || this.caseClashes.has(key)) {
+    if (this.eligibility(key) !== "sync" || this.caseClashes.has(key)) {
       this.dirty.delete(key);
       return;
     }
@@ -697,7 +745,7 @@ export class SyncEngine {
       // Gone here: nothing left that could be too large.
       if (local === null) this.tooLarge.delete(key);
       const base = this.state.bases[key] ?? null;
-      const action = decide({ local, remote, base, remoteDamagedPossible: damagedPossible });
+      const action = this.comesDownOnly(key) ? comeDown(local, remote) : decide({ local, remote, base, remoteDamagedPossible: damagedPossible });
       // A change of this device's the server refused is not sent again until the file changes again, the rights change
       // (retryRefused) or the retry's timer comes round.
       const outgoing = action.kind === "upload" || action.kind === "reupload" || action.kind === "deleteRemote";
@@ -794,8 +842,13 @@ export class SyncEngine {
         return undefined;
 
       case "upload":
-      case "reupload":
-        return this.upload(key, content!, action.kind === "upload" ? action.base : null);
+        return this.upload(key, content!, action.base);
+
+      case "reupload": {
+        const again = await this.upload(key, content!, null);
+        if (again === undefined && !isFile(key) && !this.tooLarge.has(key)) this.o.onCameBack?.(key, "trashed-elsewhere");
+        return again;
+      }
 
       case "download": {
         const theirs = await this.readRemote(key);
@@ -805,9 +858,12 @@ export class SyncEngine {
           return { remote: null };
         }
         if (!(await this.writeLocalIf(path, local, theirs.content))) return { remote: theirs.version };
+        // Gone here with a base: trashed here, and Kumbu²'s edit since brings it back.
+        const cameBack = local === null && this.state.bases[key] !== undefined && !isFile(key);
         this.localPathOf.set(key, path);
         this.forgetProblems(key);
         await this.setBase(key, theirs.version);
+        if (cameBack) this.o.onCameBack?.(key, "trashed-here");
         return undefined;
       }
 
@@ -852,6 +908,8 @@ export class SyncEngine {
       : await this.o.remote.putFile(key, content, base);
     if (!result.ok) return { remote: result.conflict.version };
     await this.setBase(key, result.version);
+    // Trashed elsewhere and met first by this upload (its base still listed here): told as `reupload` tells it.
+    if (typeof content === "string" && "recreated" in result && result.recreated) this.o.onCameBack?.(key, "trashed-elsewhere");
     return undefined;
   }
 
@@ -1020,11 +1078,13 @@ export class SyncEngine {
       for (const h of this.debounces.values()) this.o.clock.clearTimeout(h);
       this.debounces.clear();
       this.cancelRetry();
-      this.o.onAuthLost();
+      if (e instanceof VaultGoneError && this.o.onVaultGone) this.o.onVaultGone();
+      else this.o.onAuthLost();
       return;
     }
     // Offline, or anything unexpected: nothing is dropped (dirty paths stay), and a check is tried again later.
     if (!(e instanceof OfflineError)) console.error("Kumbu² Sync:", e);
+    if (e instanceof VaultChangedError) this.o.onVaultChanged?.();
     this.offline = true;
     const backoff = this.retryDelay === 0 ? RETRY_FIRST_MS : Math.min(RETRY_MAX_MS, this.retryDelay * 2);
     this.retryDelay = backoff;

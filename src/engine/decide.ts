@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // The decision table of spec §6 as a pure function of three versions.
 import type { Version } from "./ports";
 

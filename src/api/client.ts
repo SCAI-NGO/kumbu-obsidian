@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // The Kumbu² REST API over an injected HTTP function: requestUrl in Obsidian, fetch in Node.
 import {
-  AuthError, OfflineError, RejectedError,
+  AuthError, OfflineError, RejectedError, VaultChangedError, VaultGoneError,
   type DeleteResult, type FileDeleteResult, type FilePutResult, type ListedVault, type MoveResult, type PutResult, type RemoteApi,
   type RemoteEntry, type RemoteFile, type RemoteNote, type Version, type VersionsAnswer,
 } from "../engine/ports";
@@ -21,13 +21,23 @@ export type HttpFn = (r: HttpRequest) => Promise<HttpResponse>;
 
 const WRONG_CODE = "This code is not valid (any more).";
 
+/** A note created anew after its base was found gone: the engine tells the person, as for one it found gone itself. */
+const recreated = (r: PutResult): PutResult => (r.ok ? { ...r, recreated: true } : r);
+
 export class KumbuApi implements RemoteApi {
   private readonly server: string;
   /** What the last versions answer said, for a 304, which says nothing; null until one has come. */
   private attachments: boolean | null = null;
 
-  /** `key`: a device's API key; null for a browser session, whose cookie the host's HTTP function sends. */
-  constructor(private readonly http: HttpFn, server: string, private readonly vault: string, private readonly key: string | null) {
+  /**
+   * `key`: a device's API key; null for a browser session, whose cookie the host's HTTP function sends. `vaultId`: sent
+   * with every request, so that the server refuses one whose name is another vault's by now; a key's device holds one
+   * vault and sends none.
+   */
+  constructor(
+    private readonly http: HttpFn, server: string, private readonly vault: string, private readonly key: string | null,
+    private readonly vaultId: string | null = null,
+  ) {
     this.server = trimServer(server);
   }
 
@@ -45,13 +55,15 @@ export class KumbuApi implements RemoteApi {
     if (r.status === 304) {
       return { full: true, entries: [], cursor: "", state, damaged: 0, unchanged: true, attachments: this.attachments === true };
     }
-    if (r.status === 404) throw new AuthError(errorOf(r) ?? `This key can't open the vault ${this.vault} any more.`);
+    if (r.status === 404) throw new VaultGoneError(errorOf(r) ?? `This key can't open the vault ${this.vault} any more.`);
     expectOk(r);
     const view = parse<VersionsView>(r);
     this.attachments = view.attachments === true;
     const entries: RemoteEntry[] = view.notes.map((n) => ({
       path: fromApiPath(this.vault, n.path), version: n.version, ...(n.kind === undefined ? {} : { kind: n.kind }),
       ...(typeof n.size === "number" ? { size: n.size } : {}),
+      ...(typeof n.createdAt === "string" ? { createdAt: n.createdAt } : {}),
+      ...(typeof n.writtenAt === "string" ? { writtenAt: n.writtenAt } : {}),
     }));
     if (!view.full) for (const p of view.deleted ?? []) entries.push({ path: fromApiPath(this.vault, p), version: null });
     return {
@@ -75,13 +87,13 @@ export class KumbuApi implements RemoteApi {
       const conflict = await this.conflictOf(r, path);
       if (conflict) return { ok: false, conflict };
       // The note is gone meanwhile: the local text wins and becomes a new note, as for "local changed, remote gone".
-      if (base !== null) return this.put(path, content, null);
+      if (base !== null) return recreated(await this.put(path, content, null));
       throw new OfflineError(errorOf(r) ?? "The server refused the write and the note isn't there; trying again later.");
     }
     if (r.status === 404) {
       // With a base, 404 is the note gone (the server's answer to a version it can't find): create it anew.
-      if (base !== null) return this.put(path, content, null);
-      throw new AuthError(errorOf(r) ?? `This key can't open the vault ${this.vault} any more.`);
+      if (base !== null) return recreated(await this.put(path, content, null));
+      throw new VaultGoneError(errorOf(r) ?? `This key can't open the vault ${this.vault} any more.`);
     }
     expectOk(r);
     return { ok: true, version: parse<NoteView>(r).version };
@@ -197,17 +209,29 @@ export class KumbuApi implements RemoteApi {
 
   private send(method: string, path: string, body?: unknown, extra: Record<string, string> = {}): Promise<HttpResponse> {
     const headers: Record<string, string> = { ...this.authorization(), ...extra };
-    return call(this.http, { method, url: this.server + path, headers }, body);
+    return this.checked(call(this.http, { method, url: this.server + path, headers }, body));
   }
 
   /** The body as it is: the server reads the format from the bytes and ignores the Content-Type. */
   private sendBytes(method: string, path: string, bytes: ArrayBuffer): Promise<HttpResponse> {
     const headers = { ...this.authorization(), "Content-Type": "application/octet-stream" };
-    return call(this.http, { method, url: this.server + path, headers, body: bytes });
+    return this.checked(call(this.http, { method, url: this.server + path, headers, body: bytes }));
   }
 
   private authorization(): Record<string, string> {
-    return this.key === null ? {} : { Authorization: `Bearer ${this.key}` };
+    return {
+      ...(this.key === null ? {} : { Authorization: `Bearer ${this.key}` }),
+      ...(this.vaultId === null ? {} : { "Kumbu-Vault-Id": this.vaultId }),
+    };
+  }
+
+  /** Before any other reading of the answer: a 409 for another vault is no conflict, and nothing may follow it. */
+  private async checked(response: Promise<HttpResponse>): Promise<HttpResponse> {
+    const r = await response;
+    if (r.status === 409 && errorField(r, "code") === "vault-changed") {
+      throw new VaultChangedError(errorOf(r) ?? `${this.vault} is another vault now.`);
+    }
+    return r;
   }
 }
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // The "vault changed" hints over a WebSocket, with backoff, a polling fallback and the hourly full check (spec §6).
 import { AuthError, OfflineError, type Clock, type ConnectionMode } from "../engine/ports";
 import { CLOSE_KEY_REVOKED, type HintMessage } from "../api/types";

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // Every request and response shape of the Kumbu² server the plugin uses, and nowhere else.
 // Source: the API contract in kumbukumbu's docs/superpowers/plans/2026-10-26-obsidian-sync-server.md
 // and src/Kumbu.Server/Api/NoteApi.cs, FileApi.cs and SyncApi.cs. Paths are vault-tree paths ("/Work/plan.md").
@@ -18,8 +18,13 @@ export interface VersionsView {
   /** True when asked with attachments=1 of a server that keeps attachments; absent from an older server. */
   attachments?: boolean;
 }
-/** `kind` may also be one the plugin doesn't know ("file" from 0.6.0 on): such entries are left alone. `size`: an attachment's bytes, from 0.6.0 on. */
-export interface VersionEntry { path: string; version: string; kind?: "note" | "image" | "pdf" | "folder"; size?: number; }
+/**
+ * `kind` may also be one the plugin doesn't know ("file" from 0.6.0 on): such entries are left alone. `size`: an
+ * attachment's bytes, from 0.6.0 on. `createdAt`, `writtenAt` (ISO, UTC): from 0.8.0 on, with attachments=1.
+ */
+export interface VersionEntry {
+  path: string; version: string; kind?: "note" | "image" | "pdf" | "folder"; size?: number; createdAt?: string; writtenAt?: string;
+}
 
 /** GET/PUT /api/notes/{vault}/{path}. */
 export interface NoteView {

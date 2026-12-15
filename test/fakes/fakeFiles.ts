@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // In-memory LocalFiles. `caseInsensitive` makes lookups ignore case, as on macOS, Windows and Android.
 import { eligibility, isMarker } from "../../src/engine/paths";
 import type { FileStat, LocalFiles, Version } from "../../src/engine/ports";

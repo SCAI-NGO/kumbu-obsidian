@@ -34,6 +34,12 @@ export default defineConfig([
     rules: { "obsidianmd/prefer-file-manager-trash-file": "off" },
   },
   {
+    // The Eidolon core's copy names the types file as Obsidian keeps it by default, for hosts that sync it (ADR 0053 in
+    // kumbukumbu); the plugin never asks for it (no typesFile), so the configured folder doesn't matter here.
+    files: ["src/engine/paths.ts"],
+    rules: { "obsidianmd/hardcoded-config-path": "off" },
+  },
+  {
     // minAppVersion is 1.11.4: display() and setWarning() are what that version has; their 1.13 successors
     // (getSettingDefinitions, setDestructive) would not run there.
     files: ["src/obsidian/settingsTab.ts", "src/obsidian/modals.ts"],

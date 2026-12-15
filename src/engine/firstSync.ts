@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // The first sync's merge plan (spec §6, "First sync"): what each side has, and what needs one choice.
 import type { NotSynced, SyncState, Version } from "./ports";
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // One queue per vault: every sync operation runs here, one at a time (spec §6, rule 1).
 
 interface Entry { job: () => Promise<void>; key: string | undefined; promise: Promise<void>; settle: (e?: unknown) => void; }
