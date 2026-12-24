@@ -39,7 +39,8 @@ export interface NoteView {
 }
 
 /** PUT /api/notes/{vault}/{path}; version omitted to create. */
-export interface PutNoteRequest { content: string; version?: string; }
+/** `again`: put back a note this device had, and changed while it was gone; the server marks it Not for AI if it was. */
+export interface PutNoteRequest { content: string; version?: string; again?: true; }
 
 /** 409 on PUT and DELETE. */
 export interface ConflictView { error: string; current?: { content: string; version: string }; }

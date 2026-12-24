@@ -157,10 +157,13 @@ export class FakeServer implements RemoteApi {
 
   async put(path: string, content: string, base: Version | null): Promise<PutResult> {
     await this.enter("put", [path, content, base]);
+    // Hashed first: the check and the write are one step, as on the server, so no agent write slips in between.
+    const text = normaliseText(content);
+    const hashed = await versionOf(text);
     const existing = this.notes.get(path);
     if (existing && existing.version !== base) return { ok: false, conflict: { content: existing.content, version: existing.version } };
     // A base for a note that is gone is the server's 404, which the client turns into a create.
-    await this.store(path, content, this.deviceWriter);
+    this.commit(path, text, hashed, this.deviceWriter);
     const version = this.notes.get(path)!.version;
     return this.leave("put", base !== null && !existing ? { ok: true, version, recreated: true } : { ok: true, version });
   }
@@ -208,9 +211,11 @@ export class FakeServer implements RemoteApi {
     if (!this.attachmentsSupported) throw new RejectedError("Not found.", 404);
     this.refuseMarker(path);
     if (isMarker(path) && bytes.byteLength > 0) throw new RejectedError("A .vaultkeep keeps its folder and holds nothing; send it empty.", 400);
+    const copy = new Uint8Array(bytes).slice();
+    const hashed = await versionOfBytes(copy);
     const existing = this.files.get(path);
     if (existing && existing.version !== base) return { ok: false, conflict: { version: existing.version } };
-    await this.storeFile(path, new Uint8Array(bytes), this.deviceWriter);
+    this.commitFile(path, copy, hashed, this.deviceWriter);
     return { ok: true, version: this.files.get(path)!.version };
   }
 
@@ -242,15 +247,23 @@ export class FakeServer implements RemoteApi {
 
   private async storeFile(path: string, bytes: Uint8Array, writer: string, at = this.now()): Promise<void> {
     const copy = bytes.slice();
+    this.commitFile(path, copy, await versionOfBytes(copy), writer, at);
+  }
+
+  private commitFile(path: string, copy: Uint8Array, version: Version, writer: string, at = this.now()): void {
     const stamp = new Date(at).toISOString();
-    this.files.set(path, { bytes: copy, lastWriter: writer, at: stamp, created: this.files.get(path)?.created ?? stamp, version: await versionOfBytes(copy) });
+    this.files.set(path, { bytes: copy, lastWriter: writer, at: stamp, created: this.files.get(path)?.created ?? stamp, version });
     this.touch(path, at);
   }
 
   /** Returns the text it replaced, as it was at the moment of the write (a blind write, like an agent's). */
   private async store(path: string, content: string, writer: string, at = this.now()): Promise<string | undefined> {
     const text = normaliseText(content);
-    const version = await versionOf(text);
+    return this.commit(path, text, await versionOf(text), writer, at);
+  }
+
+  /** The write itself, with no await in it: what it replaced is what was there at that moment. */
+  private commit(path: string, text: string, version: Version, writer: string, at = this.now()): string | undefined {
     const previous = this.notes.get(path)?.content;
     const stamp = new Date(at).toISOString();
     this.notes.set(path, { content: text, lastWriter: writer, at: stamp, created: this.notes.get(path)?.created ?? stamp, version });
