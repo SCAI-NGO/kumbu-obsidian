@@ -80,19 +80,22 @@ export class KumbuApi implements RemoteApi {
     return { path: fromApiPath(this.vault, n.path), content: n.content, version: n.version, lastWriter: n.lastWriter, lastWriteAt: n.lastWriteAt };
   }
 
-  async put(path: string, content: string, base: Version | null): Promise<PutResult> {
-    const body: PutNoteRequest = base === null ? { content: normaliseText(content) } : { content: normaliseText(content), version: base };
+  put(path: string, content: string, base: Version | null): Promise<PutResult> {
+    return this.putNote(path, base === null ? { content: normaliseText(content) } : { content: normaliseText(content), version: base });
+  }
+
+  private async putNote(path: string, body: PutNoteRequest): Promise<PutResult> {
     const r = await this.send("PUT", urlFor(this.vault, path), body);
     if (r.status === 409) {
       const conflict = await this.conflictOf(r, path);
       if (conflict) return { ok: false, conflict };
       // The note is gone meanwhile: the local text wins and becomes a new note, as for "local changed, remote gone".
-      if (base !== null) return recreated(await this.put(path, content, null));
+      if (body.version !== undefined) return recreated(await this.putNote(path, { content: body.content, again: true }));
       throw new OfflineError(errorOf(r) ?? "The server refused the write and the note isn't there; trying again later.");
     }
     if (r.status === 404) {
       // With a base, 404 is the note gone (the server's answer to a version it can't find): create it anew.
-      if (base !== null) return recreated(await this.put(path, content, null));
+      if (body.version !== undefined) return recreated(await this.putNote(path, { content: body.content, again: true }));
       throw new VaultGoneError(errorOf(r) ?? `This key can't open the vault ${this.vault} any more.`);
     }
     expectOk(r);
@@ -133,18 +136,23 @@ export class KumbuApi implements RemoteApi {
   }
 
   /** Uploads the bytes as they are: created without a base, else only over that version (409: a conflict). */
-  async putFile(path: string, bytes: ArrayBuffer, base: Version | null): Promise<FilePutResult> {
-    const query = base === null ? "" : `?version=${encodeURIComponent(base)}`;
+  putFile(path: string, bytes: ArrayBuffer, base: Version | null): Promise<FilePutResult> {
+    return this.putBytes(path, bytes, base);
+  }
+
+  /** `again`: as `PutNoteRequest` has it. */
+  private async putBytes(path: string, bytes: ArrayBuffer, base: Version | null, again = false): Promise<FilePutResult> {
+    const query = base !== null ? `?version=${encodeURIComponent(base)}` : again ? "?again=true" : "";
     const r = await this.sendBytes("PUT", fileUrlFor(this.vault, path) + query, bytes);
     if (r.status === 409) {
       const conflict = await this.fileConflictOf(r, path);
       if (conflict) return { ok: false, conflict };
       // Gone meanwhile: the local file wins and is uploaded anew, as a note is.
-      if (base !== null) return this.putFile(path, bytes, null);
+      if (base !== null) return this.putBytes(path, bytes, null, true);
       throw new OfflineError(errorOf(r) ?? "The server refused the upload and the file isn't there; trying again later.");
     }
     if (r.status === 404) {
-      if (base !== null) return this.putFile(path, bytes, null);
+      if (base !== null) return this.putBytes(path, bytes, null, true);
       // Not AuthError, as a note's create: a server without attachments answers 404 here too, and a key that lost
       // the vault is told so by the next versions.
       throw new RejectedError(errorOf(r) ?? "This server keeps no attachments.", 404);

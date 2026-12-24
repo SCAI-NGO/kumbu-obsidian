@@ -89,7 +89,7 @@ const pad = (n: number) => String(n).padStart(2, "0");
 /**
  * "projects/Plan.md" → "projects/Plan (conflict Laptop 2026-10-27 10-15).md", local time. An attachment keeps its
  * extension: "shot.png" → "shot (conflict Laptop 2026-10-27 10-15).png". No device (a shared vault, or not knowing):
- * "projects/Plan (conflict 2026-10-27 10-15).md".
+ * "projects/Plan (conflict 2026-10-27 10-15).md". The server knows a copy by this name (CopyNames.ConflictOriginal).
  */
 export function conflictCopyPath(path: string, device: string | null, at: Date): string {
   const ext = extensionOf(path);

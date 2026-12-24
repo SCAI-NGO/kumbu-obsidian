@@ -4,13 +4,12 @@ import type { Version } from "./ports";
 
 export type Action =
   | { kind: "nothing" }
-  | { kind: "upload"; base: Version | null } // base null: create
+  | { kind: "upload"; base: Version | null } // base null: create; a base whose note is gone: put back
   | { kind: "download" }
   | { kind: "trashLocal" } // remote gone, local unchanged
   | { kind: "recordBase"; version: Version }
   | { kind: "conflict" }
-  | { kind: "deleteRemote"; base: Version }
-  | { kind: "reupload" }; // remote gone, local changed: create anew
+  | { kind: "deleteRemote"; base: Version };
 
 /** `local`/`remote` null means absent. `remoteDamagedPossible`: a full list with `damaged > 0`. */
 export interface Sides { local: Version | null; remote: Version | null; base: Version | null; remoteDamagedPossible: boolean; }
@@ -28,7 +27,8 @@ export function decide({ local, remote, base, remoteDamagedPossible }: Sides): A
   }
 
   if (remote === null) {
-    if (local !== base) return { kind: "reupload" };
+    // With its base: what the server had there says how it is put back (Not for AI).
+    if (local !== base) return { kind: "upload", base };
     // A missing note may be one of the damaged ones, so absence alone trashes nothing.
     return remoteDamagedPossible ? { kind: "nothing" } : { kind: "trashLocal" };
   }
